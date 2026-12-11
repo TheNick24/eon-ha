@@ -12,9 +12,9 @@ genau diese Zeitspanne. Den Vergleich übernimmt deshalb
 """
 
 import os
+import json
 import logging
 
-import requests
 from tinydb import TinyDB, Query
 
 try:  # als Paket (Home Assistant)
@@ -22,6 +22,7 @@ try:  # als Paket (Home Assistant)
         AtomicJSONStorage,
         FetchResult,
         newest,
+        n2g_request_json,
         quarantine_corrupt_db,
         ts_allows_update,
         value_allows_update,
@@ -31,6 +32,7 @@ except ImportError:  # direkter Aufruf: python app/get_web_data.py
         AtomicJSONStorage,
         FetchResult,
         newest,
+        n2g_request_json,
         quarantine_corrupt_db,
         ts_allows_update,
         value_allows_update,
@@ -112,19 +114,20 @@ def run(lan_alive: bool = False, lan_has_power: bool = True) -> FetchResult:
         _LOGGER.error("Web-Daten: ACCESS_TOKEN nicht vorhanden")
         return FetchResult(False, source=SOURCE, error="ACCESS_TOKEN fehlt")
 
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-    }
-
     try:
-        response = requests.get(CONSUMPTION_URL, headers=headers, timeout=15)
-        if response.status_code == 401:
+        status, text = n2g_request_json(
+            CONSUMPTION_URL,
+            method="GET",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if status == 401:
             _LOGGER.warning("Web-Daten: 401 – Token ungültig")
             return FetchResult(False, source=SOURCE, error="401 Token ungültig")
-        response.raise_for_status()
-        data = response.json()
-    except requests.RequestException as err:
+        if status != 200:
+            _LOGGER.error("Web-Daten: HTTP %d %s", status, text[:200])
+            return FetchResult(False, source=SOURCE, error=f"HTTP {status}")
+        data = json.loads(text)
+    except (ValueError, OSError) as err:
         _LOGGER.error("Web-Daten: Fehler – %s", err)
         return FetchResult(False, source=SOURCE, error=str(err))
 

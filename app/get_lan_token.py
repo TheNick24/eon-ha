@@ -1,17 +1,20 @@
-"""LAN-Token für die iONA Box über die Web-API generieren und speichern.
+"""LAN-Token für die iONA/E.ON Box über die Web-API generieren und speichern.
 
 Benötigt einen gültigen Web-Token (WebToken.env).
 Speichert das Ergebnis in LanToken.env.
+
+Cloud-Aufruf über urllib (fetch_utils.n2g_request_json), weil Cloudflare die
+TLS-Signatur von `requests` blockt (HTTP 403).
 """
 
+import json
 import os
 import logging
-import requests
 
 try:  # als Paket (Home Assistant)
-    from .fetch_utils import write_env_atomic
+    from .fetch_utils import write_env_atomic, n2g_request_json
 except ImportError:  # direkter Aufruf: python app/get_lan_token.py
-    from fetch_utils import write_env_atomic  # type: ignore[no-redef]
+    from fetch_utils import write_env_atomic, n2g_request_json  # type: ignore[no-redef]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,18 +54,22 @@ def run() -> bool:
         _LOGGER.error("ACCESS_TOKEN nicht in WebToken.env gesetzt")
         return False
 
-    headers = {"authorization": f"Bearer {access_token}"}
-
     try:
-        response = requests.get(LAN_TOKEN_URL, headers=headers, timeout=15)
-        if response.status_code == 401:
+        status, text = n2g_request_json(
+            LAN_TOKEN_URL,
+            method="GET",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if status == 401:
             _LOGGER.warning("LAN-Token: 401 – Web-Token ungültig")
             return False
-        response.raise_for_status()
-        _save_token(response.json())
+        if status != 200:
+            _LOGGER.error("LAN-Token: HTTP %d %s", status, text[:200])
+            return False
+        _save_token(json.loads(text))
         _LOGGER.info("Neuer LAN-Token erfolgreich gespeichert")
         return True
-    except requests.RequestException as err:
+    except (ValueError, OSError) as err:
         _LOGGER.error("Fehler beim LAN-Token-Abruf: %s", err)
         return False
 

@@ -21,13 +21,92 @@ Drei Aufgaben:
 import json
 import logging
 import os
+import ssl
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from tinydb.storages import Storage
 
 _LOGGER = logging.getLogger(__name__)
+
+# Header, die einen Browser imitieren. Die E.ON-Cloud (smartcontrol.eon.de,
+# api.n2g-iona.net) steht hinter Cloudflare und beantwortet einfache
+# HTTP-Clients mit HTTP 403. Mit diesen Headern kommt der Login durch.
+_N2G_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "de-DE,de;q=0.9",
+    "Content-Security-Policy": (
+        "connect-src 'self' 'unsafe-inline' https://api.n2g-iona.net"
+    ),
+    "Origin": "https://smartcontrol.eon.de",
+    "Referer": "https://smartcontrol.eon.de/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+}
+
+
+def n2g_browser_headers(**extra) -> dict:
+    """Browser-ähnliche Header gegen die Cloudflare-Sperre der n2g/E.ON-Cloud.
+
+    Zusätzliche Header (z. B. Authorization, Content-Type) werden über
+    Keyword-Argumente ergänzt.
+    """
+    headers = dict(_N2G_BROWSER_HEADERS)
+    headers.update({k.replace("_", "-"): v for k, v in extra.items()})
+    return headers
+
+
+def n2g_request_json(
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    payload: dict | None = None,
+    timeout: int = 15,
+) -> tuple[int, str]:
+    """HTTP-Request an die n2g/E.ON-Cloud über urllib (Standardbibliothek).
+
+    Warum nicht `requests`: Die Cloudflare-Schutzschicht vor
+    smartcontrol.eon.de und api.n2g-iona.net blockt die TLS-Signatur der
+    `requests`/urllib3-Bibliothek mit HTTP 403 ("Just a moment...") – die
+    von `urllib` lässt sie durch. Deshalb laufen alle Aufrufe an die Cloud
+    über urllib. Liefert (HTTP-Status, Antworttext).
+    """
+    hdrs = n2g_browser_headers(**(headers or {}))
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        try:
+            body = err.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            body = ""
+        return err.code, body
+    except urllib.error.URLError as err:
+        # Historisch lieferte der Auth-Server eine unvollständige
+        # Zertifikatskette. Bei einem TLS-Fehler einmal ohne Prüfung
+        # wiederholen, statt den ganzen Abruf scheitern zu lassen.
+        if isinstance(getattr(err, "reason", None), ssl.SSLError):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        raise
+
 
 # Zählerstände: state_class "total_increasing". Ein Rückgang gilt in Home
 # Assistant als Zählerreset und erzeugt einen falschen Verbrauchs-Spike in

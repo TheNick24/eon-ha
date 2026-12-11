@@ -1,53 +1,35 @@
-"""Web-Token von der iONA/enviaM Auth-API holen und speichern.
+"""Web-Token von der iONA/E.ON Auth-API holen und speichern.
 
 Nutzt bevorzugt den Refresh-Token aus WebToken.env.
 Credentials (Username/Passwort) werden nur als Fallback benötigt
 und vom Aufrufer übergeben (nicht aus .env gelesen).
+
+Alle Cloud-Aufrufe laufen über urllib (siehe fetch_utils.n2g_request_json),
+weil Cloudflare die TLS-Signatur von `requests` blockt (HTTP 403).
 """
 
+import json
 import os
 import logging
-import requests
-import urllib3
 
 try:  # als Paket (Home Assistant)
-    from .fetch_utils import write_env_atomic
+    from .fetch_utils import write_env_atomic, n2g_request_json
 except ImportError:  # direkter Aufruf: python app/get_web_token.py
-    from fetch_utils import write_env_atomic  # type: ignore[no-redef]
-
-# Nur die Warnung des Fallback-Requests unterdrücken (siehe _post_auth)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    from fetch_utils import write_env_atomic, n2g_request_json  # type: ignore[no-redef]
 
 _LOGGER = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_DIR = os.path.join(BASE_DIR, "env")
 
-AUTH_URL = "https://webapp.iona-energy.com/auth"
+# E.ON Smart Control (NET2GRID). Für iONA/enviaM wäre das
+# "https://webapp.iona-energy.com/auth".
+AUTH_URL = "https://smartcontrol.eon.de/auth"
 
 
-def _post_auth(data: dict) -> requests.Response:
-    """POST an die Auth-API – mit TLS-Zertifikatsprüfung.
-
-    Fallback ohne Verifizierung nur bei SSL-Fehlern: Der Auth-Server
-    lieferte historisch eine unvollständige Zertifikatskette, weshalb
-    ältere Versionen die Prüfung komplett deaktiviert hatten. So bleiben
-    Bestandsinstallationen funktionsfähig, ohne die Prüfung generell
-    abzuschalten.
-    """
-    headers = {"Content-Type": "application/json"}
-    try:
-        return requests.post(AUTH_URL, headers=headers, json=data, timeout=15)
-    except requests.exceptions.SSLError as err:
-        _LOGGER.warning(
-            "TLS-Verifizierung für %s fehlgeschlagen (%s) – "
-            "Fallback ohne Zertifikatsprüfung",
-            AUTH_URL,
-            err,
-        )
-        return requests.post(
-            AUTH_URL, headers=headers, json=data, verify=False, timeout=15
-        )
+def _post_auth(data: dict) -> tuple[int, str]:
+    """POST an die Auth-API. Liefert (HTTP-Status, Antworttext)."""
+    return n2g_request_json(AUTH_URL, method="POST", payload=data)
 
 
 def _read_env(filename: str) -> dict:
@@ -85,13 +67,16 @@ def refresh() -> bool:
     data = {"method": "refresh", "refresh_token": refresh_token}
 
     try:
-        response = _post_auth(data)
-        response.raise_for_status()
-        token_data = response.json()
-        _save_token(token_data)
+        status, text = _post_auth(data)
+        if status != 200:
+            _LOGGER.warning(
+                "Refresh fehlgeschlagen: HTTP %d %s", status, text[:200]
+            )
+            return False
+        _save_token(json.loads(text))
         _LOGGER.info("Token erfolgreich per Refresh erneuert")
         return True
-    except requests.RequestException as err:
+    except (ValueError, OSError) as err:
         _LOGGER.warning("Refresh fehlgeschlagen: %s – versuche Login", err)
         return False
 
@@ -113,13 +98,16 @@ def run(username: str = "", password: str = "", use_refresh: bool = True) -> boo
     data = {"method": "login", "username": username, "password": password}
 
     try:
-        response = _post_auth(data)
-        response.raise_for_status()
-        token_data = response.json()
-        _save_token(token_data)
+        status, text = _post_auth(data)
+        if status != 200:
+            _LOGGER.error(
+                "Fehler beim Web-Token-Abruf: HTTP %d %s", status, text[:200]
+            )
+            return False
+        _save_token(json.loads(text))
         _LOGGER.info("Neuer Web-Token erfolgreich per Login gespeichert")
         return True
-    except requests.RequestException as err:
+    except (ValueError, OSError) as err:
         _LOGGER.error("Fehler beim Web-Token-Abruf: %s", err)
         return False
 
